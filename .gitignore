@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+
+# Virtual environments
+.venv/
+.venv
+
+# IDE
+.DS_Store
+.vscode/
+.idea/
+
+# Data
+chroma_db/
+test_chroma_db/
+
+# Env
+.env
+
+# Logs
+*.log
+
+# Node (for MCP)
+node_modules/

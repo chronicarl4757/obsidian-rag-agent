@@ -1,0 +1,19 @@
+{
+  "test_cases": [
+    {
+      "question": "MCP 协议的核心概念是什么？",
+      "ground_truth_docs": ["RAG-Tutorial/mcp-intro.md"],
+      "top_k": 4
+    },
+    {
+      "question": "如何使用 LangChain 实现 RAG？",
+      "ground_truth_docs": ["RAG-Tutorial/langchain-rag.md"],
+      "top_k": 4
+    },
+    {
+      "question": "Obsidian 笔记如何加载到 RAG 系统？",
+      "ground_truth_docs": ["RAG-Tutorial/obsidian-loader.md"],
+      "top_k": 4
+    }
+  ]
+}

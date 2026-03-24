@@ -1,0 +1,17 @@
+version: '3.8'
+
+services:
+  obsidian-rag:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    volumes:
+      - ./chroma_db:/app/chroma_db
+      - ${OBSIDIAN_VAULT_PATH:-~/notes/OpencodeMemory}:/vault:ro
+    environment:
+      - KIMI_API_KEY=${KIMI_API_KEY}
+      - OBSIDIAN_VAULT_PATH=/vault
+      - CHROMA_PERSIST_DIRECTORY=/app/chroma_db
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
