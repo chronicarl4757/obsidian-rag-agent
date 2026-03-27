@@ -6,6 +6,8 @@
 
 ### 核心功能
 - 📚 **笔记加载**: 自动加载 Obsidian 笔记库中的 Markdown 文件
+- 📖 **电子书支持**: 支持 EPUB/MOBI 格式电子书加载与索引
+- 🔄 **增量索引**: 基于文件哈希的智能增量更新
 - 🔍 **RAG 检索**: 基于向量相似度的语义检索
 - 🔧 **MCP 协议**: 标准的 MCP Server，支持 Windsurf/Cursor 等 AI IDE
 - 📊 **评估指标**: 内置检索准确率、召回率、MRR 等评估功能
@@ -29,6 +31,7 @@
 | Re-ranker | BAAI/bge-reranker-base |
 | RAG | LangChain + ChromaDB |
 | BM25 | rank-bm25 |
+| 电子书 | ebooklib + mobi |
 | MCP | FastMCP (Python SDK) |
 | IDE | Windsurf / Cursor |
 
@@ -40,18 +43,24 @@ obsidian-rag-agent/
 │   ├── config.py              # 配置管理
 │   ├── embeddings.py          # 嵌入模型
 │   ├── obsidian_loader.py     # 笔记加载
-│   ├── rag_engine.py          # RAG 引擎
-│   ├── mcp_server.py          # MCP Server
-│   ├── evaluator.py           # 评估模块
-│   ├── retrievers/            # 检索器模块
+│   ├── ebook_loader.py         # 电子书加载 (EPUB/MOBI)
+│   ├── incremental.py          # 增量索引管理
+│   ├── rag_engine.py           # RAG 引擎
+│   ├── mcp_server.py           # MCP Server
+│   ├── evaluator.py            # 评估模块
+│   ├── retrievers/              # 检索器模块
 │   │   ├── __init__.py
-│   │   ├── hybrid.py          # Hybrid Search (BM25+Vector)
-│   │   ├── reranker.py        # Cross-Encoder Re-ranking
-│   │   └── query_enhance.py   # Multi-Query + HyDE
-│   └── splitters/             # 分块器模块
+│   │   ├── hybrid.py            # Hybrid Search (BM25+Vector)
+│   │   ├── reranker.py          # Cross-Encoder Re-ranking
+│   │   └── query_enhance.py     # Multi-Query + HyDE
+│   └── splitters/               # 分块器模块
 │       ├── __init__.py
 │       └── markdown_splitter.py # Markdown Header Chunking
 ├── tests/
+│   ├── test_rag.py              # RAG 基础测试
+│   ├── test_ebook_loader.py     # 电子书加载测试
+│   ├── test_incremental.py      # 增量索引测试
+│   └── test_books_integration.py # 书籍集成测试
 ├── docker/
 └── .env
 ```
@@ -86,7 +95,27 @@ cp .env.example .env
 ### 3. 构建知识库索引
 
 ```bash
+# 索引 Obsidian 笔记
 uv run python -c "from src.evaluator import RAGEvaluator; e = RAGEvaluator(); print(f'索引完成: {e.build_index()} chunks')"
+
+# 或使用 MCP 工具增量索引
+uv run python -c "from src.mcp_server import *; incremental_index()"
+```
+
+### 4. 索引电子书 (可选)
+
+将电子书放入 `~/notes/books/` 目录，然后：
+
+```bash
+uv run python -c "
+from src.mcp_server import *
+# 扫描书籍目录
+result = scan_books_directory()
+print(result)
+# 增量索引
+result = incremental_index()
+print(result)
+"
 ```
 
 ### 4. 运行 MCP Server
@@ -131,6 +160,21 @@ uv run python src/mcp_server.py
 | `read_note` | 读取指定笔记的内容 |
 | `get_stats` | 获取知识库统计信息 |
 | `get_config` | 获取当前检索配置 |
+
+### 电子书工具
+
+| 工具 | 说明 |
+|------|------|
+| `scan_books_directory` | 扫描书籍目录，列出所有电子书及其索引状态 |
+| `load_ebook_to_index` | 将指定电子书文件加载到索引中 |
+| `index_status` | 获取索引状态和统计信息 |
+
+### 增量索引工具
+
+| 工具 | 说明 |
+|------|------|
+| `incremental_index` | 增量索引目录中的新增/修改文件 |
+| `cleanup_index` | 清理已删除文件的索引记录 |
 
 ### 检索工具
 
@@ -306,7 +350,109 @@ print(RETRIEVER_CONFIG)
 # }
 ```
 
-## 📈 评估指标
+## 📖 电子书支持
+
+### 支持格式
+
+| 格式 | 扩展名 | 说明 |
+|------|--------|------|
+| EPUB | `.epub` | 提取章节文本和元数据 |
+| MOBI | `.mobi` | 提取文本内容 |
+
+### 使用方法
+
+```python
+from src.ebook_loader import load_ebook, get_ebook_list
+
+# 列出书籍目录中的所有电子书
+ebooks = get_ebook_list("~/notes/books")
+for book in ebooks:
+    print(f"{book['filename']}: {book['size']} bytes")
+
+# 加载单本电子书
+docs = load_ebook("/path/to/book.epub")
+print(f"提取了 {len(docs)} 个文档片段")
+
+# 从目录加载所有电子书
+from src.ebook_loader import load_ebooks_from_directory
+all_docs = load_ebooks_from_directory("~/notes/books")
+```
+
+### MCP 工具调用
+
+```python
+# 扫描书籍目录
+scan_books_directory(directory="~/notes/books")
+
+# 索引单本电子书
+load_ebook_to_index(file_path="/path/to/book.epub")
+```
+
+## 🔄 增量索引
+
+### 工作原理
+
+增量索引通过文件哈希(SHA256)检测文件变化：
+
+```
+1. 扫描目录 → 计算每个文件的哈希值
+2. 对比 index_state.json 中的已索引文件
+3. 新增/修改的文件 → 添加到向量数据库
+4. 更新 index_state.json
+```
+
+### 状态文件
+
+索引状态保存在 `chroma_db/index_state.json`:
+
+```json
+{
+  "files": {
+    "/path/to/file.md": {
+      "hash": "sha256...",
+      "indexed_at": "2026-03-27T...",
+      "chunk_count": 5
+    }
+  },
+  "last_updated": "2026-03-27T..."
+}
+```
+
+### 使用方法
+
+```python
+from src.incremental import IncrementalIndexManager
+
+# 初始化
+manager = IncrementalIndexManager("./chroma_db")
+
+# 扫描变更
+changes = manager.scan_directory_for_changes(
+    directory="~/notes",
+    extensions=[".md", ".epub", ".mobi"]
+)
+# 返回: {"new": [...], "modified": [...], "unchanged": [...], "deleted": [...]}
+
+# 标记文件已索引
+manager.mark_file_indexed("/path/to/file.md", chunk_count=10)
+
+# 获取统计信息
+stats = manager.get_stats()
+# 返回: {"total_files": 100, "total_chunks": 500, ...}
+```
+
+### MCP 工具调用
+
+```python
+# 增量索引
+incremental_index(directory="~/notes")
+
+# 查看索引状态
+index_status()
+
+# 清理已删除文件的记录
+cleanup_index()
+```
 
 | 指标 | 说明 | 目标值 |
 |------|------|--------|
