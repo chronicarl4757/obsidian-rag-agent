@@ -16,10 +16,12 @@ from src.ebook_loader import (
 )
 from src.incremental import IncrementalIndexManager, incremental_update_documents
 from src.config import KIMI_API_KEY, OBSIDIAN_VAULT_PATH, CHROMA_PERSIST_DIRECTORY
+from src.retrieval import RetrievalService, SearchRequest
 
 mcp = FastMCP("Obsidian-RAG-Agent")
 
 rag_engine = RAGEngine()
+retrieval_service = None
 
 
 def initialize_rag():
@@ -33,6 +35,22 @@ def initialize_rag():
             rag_engine.create_vectorstore(split_docs)
             return len(split_docs)
     return rag_engine.get_collection_stats().get("count", 0)
+
+
+def get_retrieval_service():
+    global retrieval_service
+    if retrieval_service is None:
+        from src.retrievers import QueryEnhancer
+        from src.config import KIMI_BASE_URL
+
+        retrieval_service = RetrievalService(
+            rag_engine=rag_engine,
+            enhancer_factory=lambda: QueryEnhancer(
+                api_key=KIMI_API_KEY,
+                base_url=KIMI_BASE_URL,
+            ),
+        )
+    return retrieval_service
 
 
 @mcp.tool()
@@ -102,64 +120,30 @@ def search_knowledge(
     - use_hyde: 是否使用假设性文档嵌入
     """
     try:
-        from src.retrievers import QueryEnhancer, multi_query_retrieve, hyde_retrieve
-        from src.config import KIMI_API_KEY, KIMI_BASE_URL
-
         stats = rag_engine.get_collection_stats()
 
         if stats.get("count", 0) == 0:
             initialize_rag()
 
-        docs, results = rag_engine.get_relevant_documents(
-            query,
-            top_k=top_k,
-            use_hybrid=use_hybrid,
-            use_reranker=use_reranker,
+        response = get_retrieval_service().search(
+            SearchRequest(
+                query=query,
+                top_k=top_k,
+                use_hybrid=use_hybrid,
+                use_reranker=use_reranker,
+                use_multi_query=use_multi_query,
+                use_hyde=use_hyde,
+            )
         )
-
-        retrieval_mode = "hybrid" if use_hybrid else "vector"
-        if use_multi_query:
-            enhancer = QueryEnhancer(api_key=KIMI_API_KEY, base_url=KIMI_BASE_URL)
-            docs = multi_query_retrieve(rag_engine, query, enhancer, top_k=top_k)
-            retrieval_mode += "+multi_query"
-            results = []
-            for i, doc in enumerate(docs):
-                results.append(
-                    {
-                        "rank": i + 1,
-                        "score": 1.0,
-                        "content": doc.page_content[:200] + "..."
-                        if len(doc.page_content) > 200
-                        else doc.page_content,
-                        "source": doc.metadata.get("source", "unknown"),
-                        "filename": doc.metadata.get("filename", "unknown"),
-                    }
-                )
-        elif use_hyde:
-            enhancer = QueryEnhancer(api_key=KIMI_API_KEY, base_url=KIMI_BASE_URL)
-            docs = hyde_retrieve(rag_engine, query, enhancer, top_k=top_k)
-            retrieval_mode += "+hyde"
-            results = []
-            for i, doc in enumerate(docs):
-                results.append(
-                    {
-                        "rank": i + 1,
-                        "score": 1.0,
-                        "content": doc.page_content[:200] + "..."
-                        if len(doc.page_content) > 200
-                        else doc.page_content,
-                        "source": doc.metadata.get("source", "unknown"),
-                        "filename": doc.metadata.get("filename", "unknown"),
-                    }
-                )
 
         return {
             "status": "success",
-            "query": query,
-            "total_docs": rag_engine.get_collection_stats().get("count", 0),
-            "results": results,
-            "retrieval_mode": retrieval_mode,
-            "reranked": use_reranker,
+            "query": response.query,
+            "total_docs": response.total_docs,
+            "results": response.results,
+            "retrieval_mode": response.retrieval_mode,
+            "rewrite_mode": response.rewrite_mode,
+            "reranked": response.reranked,
         }
     except Exception as e:
         return {"status": "error", "message": str(e)}
