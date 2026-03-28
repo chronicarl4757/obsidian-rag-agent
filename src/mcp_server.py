@@ -17,6 +17,7 @@ from src.ebook_loader import (
 from src.incremental import IncrementalIndexManager, incremental_update_documents
 from src.config import KIMI_API_KEY, OBSIDIAN_VAULT_PATH, CHROMA_PERSIST_DIRECTORY
 from src.retrieval import RetrievalService, SearchRequest
+from src.services import build_query_enhancement_service
 
 mcp = FastMCP("Obsidian-RAG-Agent")
 
@@ -39,13 +40,12 @@ def initialize_rag():
 
 def get_retrieval_service():
     global retrieval_service
-    if retrieval_service is None:
-        from src.retrievers import QueryEnhancer
+    if retrieval_service is None or retrieval_service.rag_engine is not rag_engine:
         from src.config import KIMI_BASE_URL
 
         retrieval_service = RetrievalService(
             rag_engine=rag_engine,
-            enhancer_factory=lambda: QueryEnhancer(
+            enhancer_factory=lambda: build_query_enhancement_service(
                 api_key=KIMI_API_KEY,
                 base_url=KIMI_BASE_URL,
             ),
