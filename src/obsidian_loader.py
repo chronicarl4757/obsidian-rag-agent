@@ -4,32 +4,23 @@ from typing import List, Optional
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from src.config import OBSIDIAN_VAULT_PATH
+from src.sources.obsidian import load_markdown_sources
 
 
 def load_obsidian_notes(vault_path: Optional[str] = None) -> List[Document]:
     vault_path = vault_path or OBSIDIAN_VAULT_PATH
     vault = Path(vault_path)
-
-    markdown_files = list(vault.rglob("*.md"))
     documents = []
 
-    for md_file in markdown_files:
-        if md_file.name.startswith("_"):
-            continue
-
-        try:
-            with open(md_file, "r", encoding="utf-8") as f:
-                content = f.read()
-
-            metadata = {
-                "source": str(md_file.relative_to(vault)),
-                "filename": md_file.name,
-                "path": str(md_file),
-            }
-
-            documents.append(Document(page_content=content, metadata=metadata))
-        except Exception as e:
-            print(f"Error loading {md_file}: {e}")
+    try:
+        for source_document in load_markdown_sources(vault):
+            metadata = dict(source_document.metadata)
+            metadata["source"] = source_document.source_id
+            documents.append(
+                Document(page_content=source_document.content, metadata=metadata)
+            )
+    except Exception as e:
+        print(f"Error loading notes from {vault}: {e}")
 
     return documents
 

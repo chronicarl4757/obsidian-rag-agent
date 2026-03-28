@@ -121,6 +121,24 @@ class RAGEngine:
         docs_with_scores = self.vectorstore.similarity_search_with_score(query, k=top_k)
         return [doc for doc, score in docs_with_scores]
 
+    def delete_by_source(self, source: str) -> int:
+        if self.vectorstore is None:
+            self.load_vectorstore()
+
+        result = self.vectorstore.get(where={"source": source}, include=["documents"])
+        ids_to_delete = result.get("ids", [])
+        if ids_to_delete:
+            self.vectorstore.delete(ids=ids_to_delete)
+            self._documents_cache = [
+                doc
+                for doc in self._documents_cache
+                if doc.metadata.get("source") != source
+            ]
+        return len(ids_to_delete)
+
+    def add_to_documents_cache(self, documents: List[Document]) -> None:
+        self._documents_cache.extend(documents)
+
     def get_relevant_documents(
         self,
         query: str,

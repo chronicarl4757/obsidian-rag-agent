@@ -330,12 +330,16 @@ def incremental_index(
             if ext == ".md":
                 from src.obsidian_loader import load_obsidian_notes
 
+                vault_root = Path(target_dir)
+                relative_source = str(Path(file_path).resolve().relative_to(vault_root.resolve()))
+                deleted_count = rag_engine.delete_by_source(relative_source)
                 docs = [
                     d
-                    for d in load_obsidian_notes(Path(file_path).parent)
-                    if d.metadata.get("path") == file_path
+                    for d in load_obsidian_notes(str(vault_root))
+                    if d.metadata.get("source") == relative_source
                 ]
             elif ext in [".epub", ".mobi"]:
+                deleted_count = rag_engine.delete_by_source(file_path)
                 docs = load_ebook(file_path)
             else:
                 continue
@@ -350,6 +354,7 @@ def incremental_index(
                     rag_engine.load_vectorstore()
 
                 rag_engine.vectorstore.add_documents(split_docs)
+                rag_engine.add_to_documents_cache(split_docs)
                 manager.mark_file_indexed(file_path, chunk_count=len(split_docs))
                 total_chunks += len(split_docs)
                 indexed_files.append(file_path)
