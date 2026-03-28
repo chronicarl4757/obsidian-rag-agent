@@ -1,5 +1,7 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
+
+from src.backends import RAGSearchBackend
 
 
 @dataclass(slots=True)
@@ -20,15 +22,18 @@ class SearchResponse:
     retrieval_mode: str
     rewrite_mode: str
     reranked: bool
+    documents: list[Any] = field(default_factory=list)
 
 
 class RetrievalService:
     def __init__(
         self,
-        rag_engine,
+        rag_engine=None,
+        search_backend=None,
         enhancer_factory: Callable[[], Any] | None = None,
     ) -> None:
         self.rag_engine = rag_engine
+        self.search_backend = search_backend or RAGSearchBackend(rag_engine)
         self.enhancer_factory = enhancer_factory
 
     def _build_rewrite_mode(self, request: SearchRequest) -> str:
@@ -81,10 +86,10 @@ class RetrievalService:
     def search(self, request: SearchRequest) -> SearchResponse:
         rewrite_mode = self._build_rewrite_mode(request)
         retrieval_mode = self._build_retrieval_mode(request)
-        total_docs = self.rag_engine.get_collection_stats().get("count", 0)
+        total_docs = self.search_backend.get_collection_stats().get("count", 0)
 
         if rewrite_mode == "none":
-            docs, results = self.rag_engine.get_relevant_documents(
+            docs, results = self.search_backend.get_relevant_documents(
                 request.query,
                 top_k=request.top_k,
                 use_hybrid=request.use_hybrid,
@@ -97,12 +102,13 @@ class RetrievalService:
                 retrieval_mode=retrieval_mode,
                 rewrite_mode=rewrite_mode,
                 reranked=request.use_reranker,
+                documents=docs,
             )
 
         all_docs = []
         seen = set()
         for query in self._expand_queries(request):
-            docs, _ = self.rag_engine.get_relevant_documents(
+            docs, _ = self.search_backend.get_relevant_documents(
                 query,
                 top_k=request.top_k,
                 use_hybrid=request.use_hybrid,
@@ -126,4 +132,5 @@ class RetrievalService:
             retrieval_mode=retrieval_mode,
             rewrite_mode=rewrite_mode,
             reranked=request.use_reranker,
+            documents=docs,
         )

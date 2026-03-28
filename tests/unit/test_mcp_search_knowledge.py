@@ -35,7 +35,15 @@ class FakeApp:
     def get_server_tools(self):
         from src.server.tools import ServerTools
 
-        return ServerTools(indexing_service=object(), retrieval_service=self.retrieval_service)
+        indexing_service = type(
+            "IndexingService",
+            (),
+            {"ensure_index_ready": lambda self: {"status": "success", "count": 0}},
+        )()
+        return ServerTools(
+            indexing_service=indexing_service,
+            retrieval_service=self.retrieval_service,
+        )
 
 
 def test_search_knowledge_delegates_to_retrieval_service(monkeypatch) -> None:

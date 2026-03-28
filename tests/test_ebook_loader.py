@@ -1,164 +1,101 @@
-import sys
-import os
-import tempfile
-import shutil
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ebooklib import epub
 
+from src import ebook_loader as ebook_loader_module
 from src.ebook_loader import (
     compute_file_hash,
-    load_epub,
-    load_mobi,
+    get_ebook_list,
     load_ebook,
     load_ebooks_from_directory,
-    get_ebook_list,
+    load_epub,
+    load_mobi,
 )
 
 
-def test_compute_file_hash():
-    print("测试文件哈希计算...")
-    test_content = b"test content for hash"
-    with tempfile.NamedTemporaryFile(delete=False) as f:
-        f.write(test_content)
-        temp_path = f.name
+def _create_epub(path: Path, title: str = "Sample") -> Path:
+    book = epub.EpubBook()
+    book.set_identifier(f"id-{title}")
+    book.set_title(title)
+    book.set_language("zh")
 
-    try:
-        hash_result = compute_file_hash(temp_path)
-        assert len(hash_result) == 64
-        assert isinstance(hash_result, str)
-        print(f"  哈希值: {hash_result[:16]}...")
-        return True
-    finally:
-        os.unlink(temp_path)
-
-
-def test_load_epub():
-    print("\n测试EPUB加载...")
-    books_dir = os.path.expanduser("~/notes/books")
-    epub_files = (
-        list(Path(books_dir).glob("*.epub")) if os.path.exists(books_dir) else []
-    )
-
-    if not epub_files:
-        print("  跳过: 没有找到EPUB文件")
-        return True
-
-    epub_path = str(epub_files[0])
-    print(f"  加载: {Path(epub_path).name}")
-
-    docs = load_epub(epub_path)
-    print(f"  提取了{len(docs)} 个文档片段")
-
-    if docs:
-        print(f"  第一个文档预览: {docs[0].page_content[:100]}...")
-        print(f"  元数据: {docs[0].metadata}")
-    return len(docs) > 0
+    body = "测试内容 " * 120
+    chapter = epub.EpubHtml(title="Chapter 1", file_name="chapter_1.xhtml", lang="zh")
+    chapter.content = f"<h1>{title}</h1><p>{body}</p>"
+    book.add_item(chapter)
+    book.toc = (chapter,)
+    book.spine = ["nav", chapter]
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    epub.write_epub(str(path), book)
+    return path
 
 
-def test_load_mobi():
-    print("\n测试MOBI加载...")
-    books_dir = os.path.expanduser("~/notes/books")
-    mobi_files = (
-        list(Path(books_dir).glob("*.mobi")) if os.path.exists(books_dir) else []
-    )
+def test_compute_file_hash(tmp_path: Path) -> None:
+    test_file = tmp_path / "sample.bin"
+    test_file.write_bytes(b"test content for hash")
 
-    if not mobi_files:
-        print("  跳过: 没有找到MOBI文件")
-        return True
+    hash_result = compute_file_hash(str(test_file))
 
-    mobi_path = str(mobi_files[0])
-    print(f"  加载: {Path(mobi_path).name}")
-
-    docs = load_mobi(mobi_path)
-    print(f"  提取了{len(docs)} 个文档片段")
-
-    if docs:
-        print(f"  第一个文档预览: {docs[0].page_content[:100]}...")
-    return len(docs) > 0
+    assert len(hash_result) == 64
+    assert isinstance(hash_result, str)
 
 
-def test_load_ebook():
-    print("\n测试通用电子书加载...")
-    books_dir = os.path.expanduser("~/notes/books")
+def test_load_epub(tmp_path: Path) -> None:
+    epub_path = _create_epub(tmp_path / "sample.epub")
 
-    if not os.path.exists(books_dir):
-        print("  跳过: books目录不存在")
-        return True
+    docs = load_epub(str(epub_path))
 
-    all_files = list(Path(books_dir).glob("*.epub")) + list(
-        Path(books_dir).glob("*.mobi")
-    )
-
-    if not all_files:
-        print("  跳过: 没有找到电子书文件")
-        return True
-
-    test_file = str(all_files[0])
-    print(f"  加载: {Path(test_file).name}")
-
-    docs = load_ebook(test_file)
-    print(f"  提取了 {len(docs)} 个文档片段")
-
-    return len(docs) > 0 or len(all_files) > 0
+    assert len(docs) > 0
+    assert docs[0].metadata["filename"] == "sample.epub"
+    assert docs[0].metadata["source"] == str(epub_path)
+    assert "测试内容" in docs[0].page_content
 
 
-def test_get_ebook_list():
-    print("\n测试电子书列表获取...")
-    books_dir = os.path.expanduser("~/notes/books")
+def test_load_mobi(monkeypatch, tmp_path: Path) -> None:
+    mobi_path = tmp_path / "sample.mobi"
+    mobi_path.write_bytes(b"fake mobi")
+    extracted_dir = tmp_path / "extracted"
+    extracted_dir.mkdir()
+    html_path = extracted_dir / "chapter.html"
+    html_path.write_text("<html><body>" + ("MOBI 内容 " * 120) + "</body></html>", encoding="utf-8")
 
-    if not os.path.exists(books_dir):
-        print("  跳过: books目录不存在")
-        return True
+    monkeypatch.setattr(ebook_loader_module.mobi, "extract", lambda _: (str(extracted_dir), None))
 
-    ebooks = get_ebook_list(books_dir)
-    print(f"  找到 {len(ebooks)} 本电子书")
+    docs = load_mobi(str(mobi_path))
 
-    for ebook in ebooks[:3]:
-        print(
-            f"    - {ebook['filename']}: {ebook['size']} bytes, hash={ebook['hash'][:8]}..."
-        )
-
-    return len(ebooks) >= 0
-
-
-def test_load_ebooks_from_directory():
-    print("\n测试从目录加载电子书...")
-    books_dir = os.path.expanduser("~/notes/books")
-
-    if not os.path.exists(books_dir):
-        print("  跳过: books目录不存在")
-        return True
-
-    docs = load_ebooks_from_directory(books_dir)
-    print(f"  总共加载 {len(docs)} 个文档片段")
-
-    return len(docs) >= 0
+    assert len(docs) == 1
+    assert docs[0].metadata["filename"] == "sample.mobi"
+    assert docs[0].metadata["source"] == str(mobi_path)
+    assert "MOBI 内容" in docs[0].page_content
 
 
-if __name__ == "__main__":
-    from pathlib import Path
+def test_load_ebook_dispatches_by_extension(tmp_path: Path) -> None:
+    epub_path = _create_epub(tmp_path / "sample.epub")
 
-    os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    docs = load_ebook(str(epub_path))
 
-    tests = [
-        ("文件哈希计算", test_compute_file_hash),
-        ("EPUB加载", test_load_epub),
-        ("MOBI加载", test_load_mobi),
-        ("通用电子书加载", test_load_ebook),
-        ("电子书列表", test_get_ebook_list),
-        ("目录加载", test_load_ebooks_from_directory),
-    ]
+    assert len(docs) > 0
+    assert all(doc.metadata["filename"] == "sample.epub" for doc in docs)
 
-    passed = 0
-    for name, test_fn in tests:
-        try:
-            if test_fn():
-                print(f"✅ {name} 测试通过")
-                passed += 1
-            else:
-                print(f"❌ {name} 测试失败")
-        except Exception as e:
-            print(f"❌ {name} 测试出错: {e}")
 
-    print(f"\n{'=' * 50}")
-    print(f"测试完成: {passed}/{len(tests)} 通过")
+def test_get_ebook_list(tmp_path: Path) -> None:
+    _create_epub(tmp_path / "sample.epub")
+
+    ebooks = get_ebook_list(str(tmp_path))
+
+    assert len(ebooks) == 1
+    assert ebooks[0]["filename"] == "sample.epub"
+    assert ebooks[0]["path"] == "sample.epub"
+    assert ebooks[0]["extension"] == ".epub"
+    assert len(ebooks[0]["hash"]) == 64
+
+
+def test_load_ebooks_from_directory(tmp_path: Path) -> None:
+    _create_epub(tmp_path / "first.epub", title="First")
+    _create_epub(tmp_path / "second.epub", title="Second")
+
+    docs = load_ebooks_from_directory(str(tmp_path))
+
+    assert len(docs) >= 2
+    assert {doc.metadata["filename"] for doc in docs} == {"first.epub", "second.epub"}

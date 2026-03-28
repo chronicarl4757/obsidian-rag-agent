@@ -1,6 +1,5 @@
-import sys
 import os
-import json
+import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -45,8 +44,3 @@ def run_evaluation():
         print(f"    上下文利用率: {result['metrics']['context_utilization']}")
 
     return results
-
-
-if __name__ == "__main__":
-    os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    run_evaluation()

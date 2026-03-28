@@ -1,5 +1,4 @@
 from mcp.server.fastmcp import FastMCP
-from pathlib import Path
 from typing import Optional, List
 import os
 import sys
@@ -7,17 +6,12 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.rag_engine import RAGEngine
-from src.obsidian_loader import get_note_list, load_obsidian_notes, split_documents
-from src.ebook_loader import (
-    load_ebook,
-    load_ebooks_from_directory,
-    get_ebook_list,
-    compute_file_hash,
+from src.config import (
+    KIMI_BASE_URL,
+    KIMI_API_KEY,
+    OBSIDIAN_VAULT_PATH,
+    RETRIEVER_CONFIG,
 )
-from src.incremental import IncrementalIndexManager, incremental_update_documents
-from src.config import KIMI_API_KEY, OBSIDIAN_VAULT_PATH, CHROMA_PERSIST_DIRECTORY
-from src.retrieval import SearchRequest
-from src.services import build_query_enhancement_service
 from src.server import ApplicationContainer
 
 mcp = FastMCP("Obsidian-RAG-Agent")
@@ -26,82 +20,37 @@ rag_engine = RAGEngine()
 app_container = None
 
 
-def initialize_rag():
-    global rag_engine
-    try:
-        rag_engine.load_vectorstore()
-    except:
-        docs = load_obsidian_notes()
-        if docs:
-            split_docs = split_documents(docs)
-            rag_engine.create_vectorstore(split_docs)
-            return len(split_docs)
-    return rag_engine.get_collection_stats().get("count", 0)
-
-
 def get_app():
     global app_container
     if app_container is None or app_container.rag_engine is not rag_engine:
-        from src.config import KIMI_BASE_URL
-
-        app_container = ApplicationContainer(
+        app_container = ApplicationContainer.build_default(
             rag_engine=rag_engine,
-            index_manager=get_index_manager(),
-            note_loader=load_obsidian_notes,
-            ebook_loader=load_ebook,
-            query_enhancement_factory=lambda: build_query_enhancement_service(
-                api_key=KIMI_API_KEY,
-                base_url=KIMI_BASE_URL,
-            ),
+            vault_root=OBSIDIAN_VAULT_PATH,
+            retriever_config=RETRIEVER_CONFIG,
+            kimi_api_key=KIMI_API_KEY,
+            kimi_base_url=KIMI_BASE_URL,
         )
     return app_container
+
+
+def _call_tool(method_name: str, *args, **kwargs) -> dict:
+    try:
+        method = getattr(get_app().get_server_tools(), method_name)
+        return method(*args, **kwargs)
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
 
 
 @mcp.tool()
 def list_notes() -> dict:
     """列出 Obsidian 笔记库中的所有笔记"""
-    try:
-        notes = get_note_list()
-        return {
-            "status": "success",
-            "count": len(notes),
-            "notes": notes[:20],
-        }
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    return _call_tool("list_notes")
 
 
 @mcp.tool()
 def read_note(filename: str) -> dict:
     """读取指定笔记的内容"""
-    try:
-        vault_path = Path(OBSIDIAN_VAULT_PATH)
-        note_path = vault_path / filename
-
-        if not note_path.exists():
-            for md_file in vault_path.rglob("*.md"):
-                if (
-                    md_file.name == filename
-                    or str(md_file.relative_to(vault_path)) == filename
-                ):
-                    note_path = md_file
-                    break
-
-        if not note_path.exists():
-            return {"status": "error", "message": f"文件不存在: {filename}"}
-
-        with open(note_path, "r", encoding="utf-8") as f:
-            content = f.read()
-
-        return {
-            "status": "success",
-            "filename": note_path.name,
-            "path": str(note_path.relative_to(vault_path)),
-            "content": content,
-            "size": len(content),
-        }
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    return _call_tool("read_note", filename)
 
 
 @mcp.tool()
@@ -123,22 +72,15 @@ def search_knowledge(
     - use_multi_query: 是否使用多查询扩展
     - use_hyde: 是否使用假设性文档嵌入
     """
-    try:
-        stats = rag_engine.get_collection_stats()
-
-        if stats.get("count", 0) == 0:
-            initialize_rag()
-
-        return get_app().get_server_tools().search_knowledge(
-            query=query,
-            top_k=top_k,
-            use_hybrid=use_hybrid,
-            use_reranker=use_reranker,
-            use_multi_query=use_multi_query,
-            use_hyde=use_hyde,
-        )
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    return _call_tool(
+        "search_knowledge",
+        query=query,
+        top_k=top_k,
+        use_hybrid=use_hybrid,
+        use_reranker=use_reranker,
+        use_multi_query=use_multi_query,
+        use_hyde=use_hyde,
+    )
 
 
 @mcp.tool()
@@ -148,32 +90,22 @@ def build_index(use_markdown_headers: bool = True) -> dict:
     参数:
     - use_markdown_headers: 是否使用Markdown标题分块
     """
-    try:
-        return get_app().get_server_tools().build_index(
-            use_markdown_headers=use_markdown_headers,
-        )
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    return _call_tool(
+        "build_index",
+        use_markdown_headers=use_markdown_headers,
+    )
 
 
 @mcp.tool()
 def get_stats() -> dict:
     """获取知识库统计信息"""
-    try:
-        return get_app().get_server_tools().get_stats()
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    return _call_tool("get_stats")
 
 
 @mcp.tool()
 def get_config() -> dict:
     """获取当前检索配置"""
-    from src.config import RETRIEVER_CONFIG
-
-    return {
-        "status": "success",
-        "config": RETRIEVER_CONFIG,
-    }
+    return _call_tool("get_config")
 
 
 @mcp.tool()
@@ -191,41 +123,17 @@ def update_config(
     - multi_query_enabled: 启用多查询扩展
     - hyde_enabled: 启用HyDE
     """
-    from src.config import RETRIEVER_CONFIG
-
-    updates = {}
-    if hybrid_enabled is not None:
-        RETRIEVER_CONFIG["hybrid_enabled"] = hybrid_enabled
-        rag_engine.config["hybrid_enabled"] = hybrid_enabled
-        updates["hybrid_enabled"] = hybrid_enabled
-    if reranker_enabled is not None:
-        RETRIEVER_CONFIG["reranker_enabled"] = reranker_enabled
-        rag_engine.config["reranker_enabled"] = reranker_enabled
-        updates["reranker_enabled"] = reranker_enabled
-    if multi_query_enabled is not None:
-        RETRIEVER_CONFIG["multi_query_enabled"] = multi_query_enabled
-        updates["multi_query_enabled"] = multi_query_enabled
-    if hyde_enabled is not None:
-        RETRIEVER_CONFIG["hyde_enabled"] = hyde_enabled
-        updates["hyde_enabled"] = hyde_enabled
-
-    return {
-        "status": "success",
-        "message": "配置已更新（仅当前会话有效）",
-        "updates": updates,
-        "current_config": RETRIEVER_CONFIG,
+    updates = {
+        key: value
+        for key, value in {
+            "hybrid_enabled": hybrid_enabled,
+            "reranker_enabled": reranker_enabled,
+            "multi_query_enabled": multi_query_enabled,
+            "hyde_enabled": hyde_enabled,
+        }.items()
+        if value is not None
     }
-
-
-index_manager = None
-
-
-def get_index_manager():
-    global index_manager
-    if index_manager is None:
-        index_manager = IncrementalIndexManager(CHROMA_PERSIST_DIRECTORY)
-    return index_manager
-
+    return _call_tool("update_config", **updates)
 
 @mcp.tool()
 def scan_books_directory(directory: Optional[str] = None) -> dict:
@@ -233,27 +141,7 @@ def scan_books_directory(directory: Optional[str] = None) -> dict:
 
     参数:
     - directory: 书籍目录路径，默认为{OBSIDIAN_VAULT_PATH}/books}"""
-    try:
-        books_dir = directory or str(Path(OBSIDIAN_VAULT_PATH) / "books")
-        if not os.path.exists(books_dir):
-            return {"status": "error", "message": f"目录不存在: {books_dir}"}
-
-        ebooks = get_ebook_list(books_dir)
-        manager = get_index_manager()
-
-        for ebook in ebooks:
-            file_path = ebook["full_path"]
-            needs_indexing, status = manager.file_needs_indexing(file_path)
-            ebook["index_status"] = status
-
-        return {
-            "status": "success",
-            "directory": books_dir,
-            "total_ebooks": len(ebooks),
-            "ebooks": ebooks,
-        }
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    return _call_tool("scan_books_directory", directory=directory)
 
 
 @mcp.tool()
@@ -265,46 +153,23 @@ def incremental_index(
     参数:
     - directory: 要索引的目录路径，默认为OBSIDIAN_VAULT_PATH
     - extensions: 文件扩展名列表，默认为 [".md", ".epub", ".mobi"]"""
-    try:
-        return get_app().get_server_tools().incremental_index(
-            directory=directory or OBSIDIAN_VAULT_PATH,
-            extensions=extensions,
-        )
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    return _call_tool(
+        "incremental_index",
+        directory=directory or OBSIDIAN_VAULT_PATH,
+        extensions=extensions,
+    )
 
 
 @mcp.tool()
 def cleanup_index() -> dict:
     """清理已删除文件的向量索引"""
-    try:
-        manager = get_index_manager()
-        indexed_files = manager.get_indexed_files()
-        deleted_files = []
-
-        for file_info in indexed_files:
-            file_path = file_info.get("source", "")
-            if file_path and not os.path.exists(file_path):
-                deleted_files.append(file_path)
-                manager.remove_file_from_index(file_path)
-
-        return {
-            "status": "success",
-            "message": f"已清理 {len(deleted_files)} 个已删除文件的索引记录",
-            "deleted_files": deleted_files,
-            "note": "注意：向量数据库中的向量并未实际删除，如需完全清理请重建索引",
-        }
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    return _call_tool("cleanup_index")
 
 
 @mcp.tool()
 def index_status() -> dict:
     """获取索引状态和统计信息"""
-    try:
-        return get_app().get_server_tools().index_status()
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    return _call_tool("index_status")
 
 
 @mcp.tool()
@@ -314,42 +179,13 @@ def load_ebook_to_index(file_path: str, use_markdown_headers: bool = True) -> di
     参数:
     - file_path: 电子书文件路径
     - use_markdown_headers: 是否使用Markdown标题分块"""
-    try:
-        if not os.path.exists(file_path):
-            return {"status": "error", "message": f"文件不存在: {file_path}"}
-
-        ext = Path(file_path).suffix.lower()
-        if ext not in [".epub", ".mobi"]:
-            return {"status": "error", "message": f"不支持的文件格式: {ext}"}
-
-        docs = load_ebook(file_path)
-        if not docs:
-            return {"status": "error", "message": "无法从文件中提取内容"}
-
-        if use_markdown_headers:
-            from src.splitters import MarkdownHeaderSplitter
-
-            splitter = MarkdownHeaderSplitter(chunk_size=400, chunk_overlap=50)
-            docs = splitter.split_documents(docs)
-
-        if rag_engine.vectorstore is None:
-            rag_engine.load_vectorstore()
-
-        rag_engine.vectorstore.add_documents(docs)
-
-        manager = get_index_manager()
-        manager.mark_file_indexed(file_path, chunk_count=len(docs))
-
-        return {
-            "status": "success",
-            "message": f"成功索引电子书",
-            "file": file_path,
-            "chunks_added": len(docs),
-        }
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    return _call_tool(
+        "load_ebook_to_index",
+        file_path=file_path,
+        use_markdown_headers=use_markdown_headers,
+    )
 
 
 if __name__ == "__main__":
-    initialize_rag()
+    get_app().get_server_tools().ensure_index_ready()
     mcp.run(transport="stdio")

@@ -47,6 +47,45 @@ class FakeRAGEngine:
         return {"count": 3}
 
 
+class FakeSearchBackend:
+    def __init__(self) -> None:
+        self.calls = []
+
+    def get_collection_stats(self):
+        return {"count": 11}
+
+    def get_relevant_documents(
+        self,
+        query: str,
+        top_k: int = 4,
+        use_hybrid=None,
+        use_reranker=None,
+    ):
+        self.calls.append(
+            {
+                "query": query,
+                "top_k": top_k,
+                "use_hybrid": use_hybrid,
+                "use_reranker": use_reranker,
+            }
+        )
+        docs = [
+            Document(
+                page_content="backend-doc",
+                metadata={"source": "backend.md", "filename": "backend.md"},
+            )
+        ]
+        return docs, [
+            {
+                "rank": 1,
+                "score": 1.0,
+                "content": "backend-doc",
+                "source": "backend.md",
+                "filename": "backend.md",
+            }
+        ]
+
+
 def test_retrieval_service_uses_direct_engine_path_without_rewrite() -> None:
     engine = FakeRAGEngine()
     engine.docs_by_query["query"] = [
@@ -130,4 +169,32 @@ def test_retrieval_service_applies_rewrite_queries_without_losing_flags() -> Non
             "use_hybrid": True,
             "use_reranker": False,
         },
+    ]
+
+
+def test_retrieval_service_can_use_injected_search_backend() -> None:
+    backend = FakeSearchBackend()
+    service = RetrievalService(
+        search_backend=backend,
+        enhancer_factory=lambda: FakeEnhancer(),
+    )
+
+    response = service.search(
+        SearchRequest(
+            query="backend query",
+            top_k=1,
+            use_hybrid=False,
+            use_reranker=False,
+        )
+    )
+
+    assert response.total_docs == 11
+    assert response.results[0]["source"] == "backend.md"
+    assert backend.calls == [
+        {
+            "query": "backend query",
+            "top_k": 1,
+            "use_hybrid": False,
+            "use_reranker": False,
+        }
     ]

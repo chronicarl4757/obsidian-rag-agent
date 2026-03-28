@@ -8,33 +8,51 @@
 
 **核心流程：**
 ```
-Obsidian Vault (.md文件) / Books (.epub/.mobi)
-    → MarkdownHeaderSplitter (语义分块)
-    → ChromaDB (向量存储)
-    → HybridRetriever (BM25+Vector检索)
-    → ReRanker (可选重排序)
-    → MCP Server → AI IDE
+Obsidian Vault (.md) / Books (.epub/.mobi)
+    → Source Loader / Splitter
+    → IndexingService
+    → ChromaDocumentStore / SearchRuntime
+    → RetrievalService
+    → ServerTools / MCP Server
+    → AI IDE
 ```
 
 ## 架构
 
 ```
 src/
-├── config.py           # RETRIEVER_CONFIG 配置字典
-├── embeddings.py       # BAAI/bge-large-zh-v1.5 嵌入模型
-├── obsidian_loader.py  # 笔记加载 + 分块
-├── ebook_loader.py     # 电子书加载 (EPUB/MOBI)
-├── incremental.py       # 增量索引管理
-├── rag_engine.py       # RAGEngine 核心类
-├── mcp_server.py       # MCP工具入口
+├── backends/           # ChromaDocumentStore / SearchRuntime / RAG backend adapters
+├── config/             # Settings + 兼容配置导出
+├── indexing/           # IndexingService
+├── retrieval/          # RetrievalService + SearchRequest/SearchResponse
+├── server/             # ApplicationContainer + ServerTools
+├── services/           # SourceService / ConfigService / QueryEnhancementService
+├── sources/            # Markdown source loader
+├── ebook_loader.py     # 电子书兼容入口
+├── incremental.py      # 增量索引状态管理
+├── mcp_server.py       # MCP工具入口（薄适配层）
 ├── evaluator.py        # RAG评估指标
-├── retrievers/         # 检索策略
-│   ├── hybrid.py       # HybridRetriever (BM25+Vector)
-│   ├── reranker.py     # ReRanker (Cross-Encoder)
-│   └── query_enhance.py # QueryEnhancer (Multi-Query+HyDE)
+├── obsidian_loader.py  # Markdown 兼容入口
+├── rag_engine.py       # 兼容 facade
+├── retrievers/         # 遗留兼容层与底层检索实现
 └── splitters/
     └── markdown_splitter.py # MarkdownHeaderSplitter
 ```
+
+## 当前主路径
+
+```text
+ApplicationContainer
+  -> ServerTools
+  -> IndexingService / RetrievalService / SourceService / ConfigService
+  -> ChromaDocumentStore / SearchRuntime / RAGSearchBackend / RAGVectorBackend
+```
+
+说明：
+
+- `mcp_server.py` 负责 tool 暴露、容器缓存和统一错误包装。
+- `rag_engine.py` 仍可直接用，但主要是 facade，底层委托给 backend/runtime。
+- `retrievers/query_enhance.py` 保留兼容 API，运行时真正的 query enhancement 在 `src/services/query_enhancement.py`。
 
 ## 关键类
 
@@ -56,6 +74,43 @@ docs, results = engine.get_relevant_documents(
     use_hybrid=True,      # BM25+Vector
     use_reranker=False,    # Cross-Encoder
 )
+```
+
+注意：`RAGEngine` 现在更适合作为兼容入口；新的业务代码优先走 `IndexingService` / `RetrievalService`。
+
+### RetrievalService (`src/retrieval/`)
+
+```python
+from src.retrieval import RetrievalService, SearchRequest
+
+service = RetrievalService(rag_engine=engine)
+response = service.search(
+    SearchRequest(
+        query="查询内容",
+        top_k=4,
+        use_hybrid=True,
+        use_reranker=False,
+        use_multi_query=False,
+        use_hyde=False,
+    )
+)
+```
+
+### IndexingService (`src/indexing/`)
+
+```python
+from src.indexing import IndexingService
+
+service = IndexingService(
+    rag_engine=engine,
+    index_manager=manager,
+    note_loader=load_obsidian_notes,
+    ebook_loader=load_ebook,
+)
+
+service.build_full_index()
+service.update_incremental(directory="~/notes")
+service.cleanup_index()
 ```
 
 ### MarkdownHeaderSplitter (`src/splitters/`)
@@ -106,7 +161,7 @@ queries = enhancer.generate_multi_query("原始查询", num_queries=3)
 # HyDE
 hypothetical_answer = enhancer.generate_hyde("问题")
 
-# 直接使用
+# 兼容 helper，接受任意实现了 get_relevant_documents() 的 backend
 docs = multi_query_retrieve(engine, query, enhancer, top_k=4)
 docs = hyde_retrieve(engine, query, enhancer, top_k=4)
 ```

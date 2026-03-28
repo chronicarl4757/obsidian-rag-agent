@@ -1,87 +1,69 @@
 from typing import List, Optional, Tuple
+
 from langchain_core.documents import Document
-from langchain_chroma import Chroma
-from langchain_core.retrievers import BaseRetriever
-from src.embeddings import get_embedding_function
+
+from src.backends import ChromaDocumentStore, RAGSearchBackend, RAGVectorBackend, SearchRuntime
 from src.config import CHROMA_PERSIST_DIRECTORY, RETRIEVER_CONFIG
-from langchain_community.retrievers import BM25Retriever
-from langchain_classic.retrievers import EnsembleRetriever
-from src.splitters import MarkdownHeaderSplitter
-from src.retrievers import ReRanker
 
 
 class RAGEngine:
     def __init__(
-        self, persist_directory: Optional[str] = None, config: Optional[dict] = None
+        self,
+        persist_directory: Optional[str] = None,
+        config: Optional[dict] = None,
+        document_store: ChromaDocumentStore | None = None,
+        embedding_factory=None,
+        search_runtime=None,
+        search_backend=None,
+        vector_backend=None,
     ):
         self.persist_directory = persist_directory or CHROMA_PERSIST_DIRECTORY
-        self.embedding_function = get_embedding_function()
-        self.vectorstore = None
         self.retriever = None
         self.config = config or RETRIEVER_CONFIG
-        self._documents_cache: List[Document] = []
-        self._reranker = None
+        self.document_store = document_store or ChromaDocumentStore(
+            persist_directory=self.persist_directory,
+            embedding_factory=embedding_factory,
+        )
+        self.search_runtime = search_runtime or SearchRuntime(
+            document_store=self.document_store,
+            config=self.config,
+        )
+        self.search_backend = search_backend or RAGSearchBackend(self)
+        self.vector_backend = vector_backend or RAGVectorBackend(self)
+
+    @property
+    def vectorstore(self):
+        return self.document_store.vectorstore
+
+    @vectorstore.setter
+    def vectorstore(self, value) -> None:
+        self.document_store.vectorstore = value
+
+    @property
+    def _documents_cache(self) -> List[Document]:
+        return self.document_store.documents_cache
+
+    @_documents_cache.setter
+    def _documents_cache(self, value: List[Document]) -> None:
+        self.document_store.documents_cache = value
 
     def create_vectorstore(
         self,
         documents: List[Document],
         use_markdown_headers: Optional[bool] = None,
-    ) -> Chroma:
+    ):
         use_md = (
             use_markdown_headers
             if use_markdown_headers is not None
             else self.config.get("use_markdown_headers", False)
         )
-
-        if use_md:
-            splitter = MarkdownHeaderSplitter(
-                chunk_size=self.config.get("child_chunk_size", 500),
-                chunk_overlap=50,
-            )
-            documents = splitter.split_documents(documents)
-
-        self._documents_cache = documents
-        self.vectorstore = Chroma.from_documents(
-            documents=documents,
-            embedding=self.embedding_function,
-            persist_directory=self.persist_directory,
-        )
-        return self.vectorstore
-
-    def load_vectorstore(self) -> Chroma:
-        self.vectorstore = Chroma(
-            persist_directory=self.persist_directory,
-            embedding_function=self.embedding_function,
-        )
-        return self.vectorstore
-
-    def _build_hybrid_retriever(self, top_k: int) -> BaseRetriever:
-        if not self._documents_cache:
-            raise ValueError(
-                "No documents cached. Build index first or load documents."
-            )
-
-        vector_retriever = self.vectorstore.as_retriever(search_kwargs={"k": top_k * 2})
-
-        bm25_retriever = BM25Retriever.from_documents(
-            self._documents_cache,
-            k=top_k * 2,
+        return self.vector_backend.create_vectorstore(
+            documents,
+            use_markdown_headers=use_md,
         )
 
-        return EnsembleRetriever(
-            retrievers=[vector_retriever, bm25_retriever],
-            weights=[
-                self.config.get("hybrid_vector_weight", 0.6),
-                self.config.get("hybrid_bm25_weight", 0.4),
-            ],
-        )
-
-    def _get_reranker(self) -> Optional[ReRanker]:
-        if self._reranker is None and self.config.get("reranker_enabled", False):
-            self._reranker = ReRanker(
-                model_name=self.config.get("reranker_model", "BAAI/bge-reranker-base"),
-            )
-        return self._reranker
+    def load_vectorstore(self):
+        return self.document_store.load_vectorstore()
 
     def get_retriever(
         self,
@@ -90,54 +72,24 @@ class RAGEngine:
         fetch_k: int = 20,
         lambda_mult: float = 0.5,
         use_hybrid: Optional[bool] = None,
-    ) -> BaseRetriever:
-        if self.vectorstore is None:
-            self.load_vectorstore()
-
-        use_hyb = (
-            use_hybrid
-            if use_hybrid is not None
-            else self.config.get("hybrid_enabled", False)
+    ):
+        self.retriever = self.search_runtime.get_retriever(
+            search_type=search_type,
+            top_k=top_k,
+            fetch_k=fetch_k,
+            lambda_mult=lambda_mult,
+            use_hybrid=use_hybrid,
         )
-
-        if use_hyb and self.config.get("hybrid_enabled", False):
-            self.retriever = self._build_hybrid_retriever(top_k)
-        else:
-            self.retriever = self.vectorstore.as_retriever(
-                search_type=search_type,
-                search_kwargs={
-                    "k": top_k,
-                    "fetch_k": fetch_k,
-                    "lambda_mult": lambda_mult,
-                },
-            )
-
         return self.retriever
 
     def search(self, query: str, top_k: int = 4) -> List[Document]:
-        if self.vectorstore is None:
-            self.load_vectorstore()
-
-        docs_with_scores = self.vectorstore.similarity_search_with_score(query, k=top_k)
-        return [doc for doc, score in docs_with_scores]
+        return self.search_runtime.search(query, top_k=top_k)
 
     def delete_by_source(self, source: str) -> int:
-        if self.vectorstore is None:
-            self.load_vectorstore()
-
-        result = self.vectorstore.get(where={"source": source}, include=["documents"])
-        ids_to_delete = result.get("ids", [])
-        if ids_to_delete:
-            self.vectorstore.delete(ids=ids_to_delete)
-            self._documents_cache = [
-                doc
-                for doc in self._documents_cache
-                if doc.metadata.get("source") != source
-            ]
-        return len(ids_to_delete)
+        return self.document_store.delete_by_source(source)
 
     def add_to_documents_cache(self, documents: List[Document]) -> None:
-        self._documents_cache.extend(documents)
+        self.document_store.add_to_documents_cache(documents)
 
     def get_relevant_documents(
         self,
@@ -147,63 +99,12 @@ class RAGEngine:
         use_reranker: Optional[bool] = None,
         rerank_top_k: Optional[int] = None,
     ) -> Tuple[List[Document], List[dict]]:
-        if self.vectorstore is None:
-            self.load_vectorstore()
-
-        use_hyb = (
-            use_hybrid
-            if use_hybrid is not None
-            else self.config.get("hybrid_enabled", False)
+        return self.search_backend.get_relevant_documents(
+            query,
+            top_k=top_k,
+            use_hybrid=use_hybrid,
+            use_reranker=use_reranker,
         )
-        use_rer = (
-            use_reranker
-            if use_reranker is not None
-            else self.config.get("reranker_enabled", False)
-        )
-        rerank_k = rerank_top_k or self.config.get("rerank_top_k", 10)
-
-        if use_hyb:
-            retriever = self.get_retriever(use_hybrid=True, top_k=rerank_k)
-            docs = retriever.invoke(query)
-        else:
-            docs_with_scores = self.vectorstore.similarity_search_with_score(
-                query, k=rerank_k
-            )
-            docs = [doc for doc, _ in docs_with_scores]
-
-        if use_rer and len(docs) > top_k:
-            reranker = self._get_reranker()
-            if reranker:
-                docs = reranker.rerank(query, docs, top_k=top_k)
-        elif len(docs) > top_k:
-            docs = docs[:top_k]
-
-        results = []
-        for i, doc in enumerate(docs):
-            results.append(
-                {
-                    "rank": i + 1,
-                    "score": 1.0,
-                    "content": doc.page_content[:200] + "..."
-                    if len(doc.page_content) > 200
-                    else doc.page_content,
-                    "source": doc.metadata.get("source", "unknown"),
-                    "filename": doc.metadata.get("filename", "unknown"),
-                }
-            )
-
-        return docs[:top_k], results
 
     def get_collection_stats(self) -> dict:
-        if self.vectorstore is None:
-            try:
-                self.load_vectorstore()
-            except:
-                return {"status": "no_data", "count": 0}
-
-        count = self.vectorstore._collection.count()
-        return {
-            "status": "ok",
-            "count": count,
-            "persist_directory": self.persist_directory,
-        }
+        return self.document_store.get_collection_stats()

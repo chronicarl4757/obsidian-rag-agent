@@ -40,30 +40,50 @@
 ```
 obsidian-rag-agent/
 ├── src/
-│   ├── config.py              # 配置管理
-│   ├── embeddings.py          # 嵌入模型
-│   ├── obsidian_loader.py     # 笔记加载
-│   ├── ebook_loader.py         # 电子书加载 (EPUB/MOBI)
-│   ├── incremental.py          # 增量索引管理
-│   ├── rag_engine.py           # RAG 引擎
-│   ├── mcp_server.py           # MCP Server
+│   ├── backends/               # 向量库 / 检索 runtime / 兼容 backend
+│   ├── config/                 # 配置解析与兼容导出
+│   ├── indexing/               # 全量索引 / 增量索引 / 清理 / 电子书导入
+│   ├── retrieval/              # SearchRequest / SearchResponse / RetrievalService
+│   ├── server/                 # ApplicationContainer / ServerTools
+│   ├── services/               # SourceService / ConfigService / QueryEnhancement
+│   ├── sources/                # Markdown / 电子书 source loader
+│   ├── splitters/              # Markdown Header Chunking
+│   ├── ebook_loader.py         # 电子书兼容入口
 │   ├── evaluator.py            # 评估模块
-│   ├── retrievers/              # 检索器模块
-│   │   ├── __init__.py
-│   │   ├── hybrid.py            # Hybrid Search (BM25+Vector)
-│   │   ├── reranker.py          # Cross-Encoder Re-ranking
-│   │   └── query_enhance.py     # Multi-Query + HyDE
-│   └── splitters/               # 分块器模块
-│       ├── __init__.py
-│       └── markdown_splitter.py # Markdown Header Chunking
+│   ├── incremental.py          # 增量索引状态管理
+│   ├── mcp_server.py           # MCP Server 入口（薄适配层）
+│   ├── obsidian_loader.py      # Markdown 加载兼容入口
+│   └── rag_engine.py           # 兼容 facade，底层委托给 backend/runtime
 ├── tests/
-│   ├── test_rag.py              # RAG 基础测试
-│   ├── test_ebook_loader.py     # 电子书加载测试
-│   ├── test_incremental.py      # 增量索引测试
-│   └── test_books_integration.py # 书籍集成测试
+│   ├── unit/                   # service / backend / container 单测
+│   ├── integration/            # source / loader 集成测试
+│   ├── test_rag.py             # 兼容入口测试
+│   ├── test_ebook_loader.py    # 电子书兼容入口测试
+│   ├── test_incremental.py     # 增量索引状态测试
+│   └── test_books_integration.py
 ├── docker/
 └── .env
 ```
+
+## 🧭 当前架构
+
+当前主路径已经不是旧的 `mcp_server -> rag_engine -> helper` 单体结构，而是：
+
+```text
+MCP Server
+  -> ApplicationContainer
+  -> ServerTools
+  -> IndexingService / RetrievalService / SourceService / ConfigService
+  -> Backends (ChromaDocumentStore / SearchRuntime / RAGSearchBackend / RAGVectorBackend)
+```
+
+说明：
+
+- `mcp_server.py` 现在主要负责 MCP tool 暴露和错误映射。
+- `ApplicationContainer` 负责默认运行时装配。
+- `IndexingService` 统一处理全量索引、增量索引、cleanup、电子书导入。
+- `RetrievalService` 统一处理 rewrite、retrieve、rerank 和结果格式。
+- `rag_engine.py` 仍保留，但更多是兼容 facade，不再是主业务层。
 
 ## 🚀 快速开始
 
@@ -95,11 +115,11 @@ cp .env.example .env
 ### 3. 构建知识库索引
 
 ```bash
-# 索引 Obsidian 笔记
-uv run python -c "from src.evaluator import RAGEvaluator; e = RAGEvaluator(); print(f'索引完成: {e.build_index()} chunks')"
+# 全量构建索引
+uv run python -c "from src.mcp_server import build_index; print(build_index())"
 
-# 或使用 MCP 工具增量索引
-uv run python -c "from src.mcp_server import *; incremental_index()"
+# 增量索引
+uv run python -c "from src.mcp_server import incremental_index; print(incremental_index())"
 ```
 
 ### 4. 索引电子书 (可选)
@@ -208,10 +228,30 @@ search_knowledge(
       "filename": "RAG-ADVANCED.md"
     }
   ],
-  "retrieval_mode": "hybrid+reranker",
+  "retrieval_mode": "hybrid",
+  "rewrite_mode": "multi_query",
   "reranked": true
 }
 ```
+
+## ✅ 测试
+
+推荐先跑当前聚焦回归：
+
+```bash
+timeout 90s uv run pytest -q \
+  tests/unit \
+  tests/integration \
+  tests/test_incremental.py \
+  tests/test_rag.py \
+  tests/test_books_integration.py \
+  tests/test_ebook_loader.py
+```
+
+说明：
+
+- 这些测试已经改成基于 `tmp_path` 和临时 EPUB fixture，不依赖你本机 `~/notes`。
+- 当前聚焦回归覆盖了 container、server tools、indexing、retrieval、backend、compat facade。
 
 #### `build_index`
 

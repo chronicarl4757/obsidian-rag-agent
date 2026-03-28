@@ -2,28 +2,50 @@ from typing import List, Dict, Any, Optional
 import os
 from pathlib import Path
 from openai import OpenAI
+
+from src.config import CHROMA_PERSIST_DIRECTORY, KIMI_API_KEY, KIMI_BASE_URL
+from src.config import OBSIDIAN_VAULT_PATH
 from src.rag_engine import RAGEngine
-from src.obsidian_loader import load_obsidian_notes, split_documents, get_note_list
-from src.config import KIMI_API_KEY, KIMI_BASE_URL
+from src.retrieval import RetrievalService, SearchRequest
+from src.indexing import IndexingService
+from src.server import ApplicationContainer
 
 
 class RAGEvaluator:
     def __init__(
-        self, kimi_api_key: Optional[str] = None, kimi_base_url: Optional[str] = None
+        self,
+        kimi_api_key: Optional[str] = None,
+        kimi_base_url: Optional[str] = None,
+        client=None,
+        indexing_service: Optional[IndexingService] = None,
+        retrieval_service: Optional[RetrievalService] = None,
     ):
         self.kimi_api_key = kimi_api_key or KIMI_API_KEY
         self.kimi_base_url = kimi_base_url or KIMI_BASE_URL
-        self.client = OpenAI(
+        self.client = client or OpenAI(
             api_key=self.kimi_api_key,
             base_url=self.kimi_base_url,
         )
-        self.rag_engine = RAGEngine()
+
+        rag_engine = None
+        if indexing_service is None or retrieval_service is None:
+            rag_engine = RAGEngine()
+            container = ApplicationContainer.build_default(
+                rag_engine=rag_engine,
+                vault_root=OBSIDIAN_VAULT_PATH,
+                retriever_config=rag_engine.config,
+                kimi_api_key=self.kimi_api_key,
+                kimi_base_url=self.kimi_base_url,
+            )
+            self.indexing_service = container.get_indexing_service()
+            self.retrieval_service = container.get_retrieval_service()
+        else:
+            self.indexing_service = indexing_service
+            self.retrieval_service = retrieval_service
 
     def build_index(self, vault_path: Optional[str] = None):
-        documents = load_obsidian_notes(vault_path)
-        split_docs = split_documents(documents)
-        self.rag_engine.create_vectorstore(split_docs)
-        return len(split_docs)
+        result = self.indexing_service.build_full_index(vault_path, use_markdown_headers=True)
+        return result.get("total_chunks", 0)
 
     def calculate_precision_at_k(
         self, retrieved_docs: List[str], relevant_docs: List[str], k: int = 4
@@ -89,9 +111,14 @@ class RAGEvaluator:
     def evaluate_single(
         self, question: str, ground_truth_docs: List[str], top_k: int = 4
     ) -> Dict[str, Any]:
-        retrieved_docs, search_results = self.rag_engine.get_relevant_documents(
-            question, top_k=top_k
+        response = self.retrieval_service.search(
+            SearchRequest(
+                query=question,
+                top_k=top_k,
+            )
         )
+        retrieved_docs = response.documents
+        search_results = response.results
 
         retrieved_sources = [
             doc.metadata.get("source", "unknown") for doc in retrieved_docs

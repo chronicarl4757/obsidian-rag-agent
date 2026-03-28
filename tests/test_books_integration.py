@@ -1,207 +1,152 @@
-import sys
-import os
-import tempfile
-import shutil
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ebooklib import epub
 
-from src.ebook_loader import load_ebooks_from_directory, get_ebook_list
+from src.ebook_loader import get_ebook_list, load_ebook, load_ebooks_from_directory
 from src.incremental import IncrementalIndexManager
 from src.rag_engine import RAGEngine
 from src.splitters import MarkdownHeaderSplitter
 
 
-def test_books_directory_scan():
-    print("测试书籍目录扫描...")
-    books_dir = os.path.expanduser("~/notes/books")
+class FakeEmbeddings:
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [self._embed(text) for text in texts]
 
-    if not os.path.exists(books_dir):
-        print("  跳过: books目录不存在")
-        return True
+    def embed_query(self, text: str) -> list[float]:
+        return self._embed(text)
 
-    ebooks = get_ebook_list(books_dir)
-    print(f"  发现 {len(ebooks)} 本电子书")
+    def _embed(self, text: str) -> list[float]:
+        length = float(len(text))
+        checksum = float(sum(ord(char) for char in text) % 1000)
+        return [length, checksum, 1.0]
 
+
+def _create_epub(path: Path, title: str, body: str) -> Path:
+    book = epub.EpubBook()
+    book.set_identifier(f"id-{title}")
+    book.set_title(title)
+    book.set_language("zh")
+
+    chapter = epub.EpubHtml(title="Chapter 1", file_name="chapter_1.xhtml", lang="zh")
+    chapter.content = f"<h1>{title}</h1><p>{body}</p>"
+    book.add_item(chapter)
+    book.toc = (chapter,)
+    book.spine = ["nav", chapter]
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    epub.write_epub(str(path), book)
+    return path
+
+
+def test_books_directory_scan_returns_temp_epub_metadata(tmp_path: Path) -> None:
+    books_dir = tmp_path / "books"
+    books_dir.mkdir()
+    epub_path = _create_epub(
+        books_dir / "sample.epub",
+        title="Sample",
+        body="内容 " * 120,
+    )
+
+    ebooks = get_ebook_list(str(books_dir))
+
+    assert len(ebooks) == 1
+    assert ebooks[0]["filename"] == "sample.epub"
+    assert ebooks[0]["path"] == "sample.epub"
+    assert ebooks[0]["full_path"] == str(epub_path)
+    assert ebooks[0]["extension"] == ".epub"
+    assert len(ebooks[0]["hash"]) == 64
+
+
+def test_books_incremental_index_detects_temp_epub_changes(tmp_path: Path) -> None:
+    books_dir = tmp_path / "books"
+    books_dir.mkdir()
+    epub_path = _create_epub(
+        books_dir / "sample.epub",
+        title="Sample",
+        body="内容 " * 120,
+    )
+    manager = IncrementalIndexManager(str(tmp_path / "state"))
+
+    first_scan = manager.scan_directory_for_changes(str(books_dir), extensions=[".epub", ".mobi"])
+    manager.mark_file_indexed(str(epub_path), chunk_count=2)
+    second_scan = manager.scan_directory_for_changes(str(books_dir), extensions=[".epub", ".mobi"])
+
+    assert first_scan["new"] == [str(epub_path)]
+    assert second_scan["unchanged"] == [str(epub_path)]
+
+
+def test_books_load_and_index_builds_vectorstore_from_temp_epub(tmp_path: Path) -> None:
+    books_dir = tmp_path / "books"
+    books_dir.mkdir()
+    epub_path = _create_epub(
+        books_dir / "sample.epub",
+        title="系统设计",
+        body="RAG 系统 通过 检索 增强 生成。 " * 120,
+    )
+
+    docs = load_ebook(str(epub_path))
+    splitter = MarkdownHeaderSplitter(chunk_size=400, chunk_overlap=50)
+    split_docs = splitter.split_documents(docs)
+    engine = RAGEngine(
+        persist_directory=str(tmp_path / "chroma"),
+        embedding_factory=FakeEmbeddings,
+    )
+
+    engine.create_vectorstore(split_docs)
+    stats = engine.get_collection_stats()
+
+    assert len(docs) > 0
+    assert len(split_docs) > 0
+    assert stats["count"] == len(split_docs)
+
+
+def test_books_search_returns_documents_from_temp_epub(tmp_path: Path) -> None:
+    books_dir = tmp_path / "books"
+    books_dir.mkdir()
+    epub_path = _create_epub(
+        books_dir / "sample.epub",
+        title="检索增强",
+        body="检索增强生成 会 结合 外部 文档 和 模型 推理。 " * 120,
+    )
+
+    docs = load_ebook(str(epub_path))
+    split_docs = MarkdownHeaderSplitter(chunk_size=400, chunk_overlap=50).split_documents(docs)
+    engine = RAGEngine(
+        persist_directory=str(tmp_path / "chroma"),
+        embedding_factory=FakeEmbeddings,
+    )
+    engine.create_vectorstore(split_docs)
+
+    results, summaries = engine.get_relevant_documents("检索增强", top_k=3, use_hybrid=False)
+
+    assert len(results) > 0
+    assert len(summaries) > 0
+    assert all(doc.metadata["filename"] == "sample.epub" for doc in results)
+
+
+def test_full_books_integration_indexes_temp_epubs_end_to_end(tmp_path: Path) -> None:
+    books_dir = tmp_path / "books"
+    books_dir.mkdir()
+    _create_epub(books_dir / "first.epub", title="First", body="第一本 电子书 内容。 " * 120)
+    _create_epub(books_dir / "second.epub", title="Second", body="第二本 电子书 内容。 " * 120)
+
+    ebooks = get_ebook_list(str(books_dir))
+    docs = load_ebooks_from_directory(str(books_dir))
+    manager = IncrementalIndexManager(str(tmp_path / "state"))
     for ebook in ebooks:
-        print(
-            f"    - {ebook['filename']}: {ebook['extension']}, {ebook['size'] // 1024}KB"
-        )
+        ebook_docs = load_ebook(ebook["full_path"])
+        manager.mark_file_indexed(ebook["full_path"], chunk_count=len(ebook_docs))
 
-    return len(ebooks) >= 0
+    split_docs = MarkdownHeaderSplitter(chunk_size=400, chunk_overlap=50).split_documents(docs)
+    engine = RAGEngine(
+        persist_directory=str(tmp_path / "chroma"),
+        embedding_factory=FakeEmbeddings,
+    )
+    engine.create_vectorstore(split_docs)
 
+    idx_stats = manager.get_stats()
+    collection_stats = engine.get_collection_stats()
 
-def test_books_incremental_index():
-    print("\n测试书籍增量索引...")
-    books_dir = os.path.expanduser("~/notes/books")
-
-    if not os.path.exists(books_dir):
-        print("  跳过: books目录不存在")
-        return True
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        manager = IncrementalIndexManager(tmpdir)
-
-        changes = manager.scan_directory_for_changes(
-            books_dir, extensions=[".epub", ".mobi"]
-        )
-        print(f"  新文件: {len(changes['new'])}")
-        print(f"  已存在: {len(changes.get('unchanged', []))}")
-
-        return True
-
-
-def test_books_load_and_index():
-    print("\n测试书籍加载并建立索引...")
-    books_dir = os.path.expanduser("~/notes/books")
-
-    if not os.path.exists(books_dir):
-        print("  跳过: books目录不存在")
-        return True
-
-    ebooks = get_ebook_list(books_dir)
-    if not ebooks:
-        print("  跳过: 没有电子书文件")
-        return True
-
-    test_ebook = ebooks[0]
-    print(f"  加载测试: {test_ebook['filename']}")
-
-    from src.ebook_loader import load_ebook
-
-    docs = load_ebook(test_ebook["full_path"])
-
-    if not docs:
-        print("  警告: 未能提取文档内容")
-        return False
-
-    print(f"  提取了 {len(docs)}个文档片段")
-
-    splitter = MarkdownHeaderSplitter(chunk_size=400, chunk_overlap=50)
-    split_docs = splitter.split_documents(docs)
-    print(f"  分块后: {len(split_docs)} 个chunks")
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        engine = RAGEngine(persist_directory=tmpdir)
-        engine.create_vectorstore(split_docs)
-
-        stats = engine.get_collection_stats()
-        print(f"  向量数据库: {stats['count']} 个向量")
-
-        return stats["count"] > 0
-
-
-def test_books_search():
-    print("\n测试书籍内容搜索...")
-    books_dir = os.path.expanduser("~/notes/books")
-
-    if not os.path.exists(books_dir):
-        print("  跳过: books目录不存在")
-        return True
-
-    ebooks = get_ebook_list(books_dir)
-    if not ebooks:
-        print("  跳过: 没有电子书文件")
-        return True
-
-    from src.ebook_loader import load_ebook
-
-    docs = load_ebook(ebooks[0]["full_path"])
-    if not docs:
-        print("  跳过: 无法提取内容")
-        return True
-
-    splitter = MarkdownHeaderSplitter(chunk_size=400, chunk_overlap=50)
-    split_docs = splitter.split_documents(docs)
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        engine = RAGEngine(persist_directory=tmpdir)
-        engine.create_vectorstore(split_docs)
-
-        test_query = "内容"
-        results, _ = engine.get_relevant_documents(test_query, top_k=3)
-        print(f"  查询 '{test_query}' 返回 {len(results)} 个结果")
-
-        for i, doc in enumerate(results[:2]):
-            preview = doc.page_content[:50].replace("\n", " ")
-            print(f"    结果{i + 1}: {preview}...")
-
-        return len(results) >= 0
-
-
-def test_full_books_integration():
-    print("\n测试完整书籍集成流程...")
-    books_dir = os.path.expanduser("~/notes/books")
-
-    if not os.path.exists(books_dir):
-        print("  跳过: books目录不存在")
-        return True
-
-    print("  步骤1: 扫描目录")
-    ebooks = get_ebook_list(books_dir)
-    if not ebooks:
-        print("  跳过: 没有电子书文件")
-        return True
-    print(f"    发现 {len(ebooks)} 本电子书")
-
-    print("  步骤2: 初始化索引管理器")
-    with tempfile.TemporaryDirectory() as tmpdir:
-        manager = IncrementalIndexManager(tmpdir)
-        print(f"    状态文件: {manager.state_file_path}")
-
-        print("  步骤3: 扫描变更")
-        changes = manager.scan_directory_for_changes(
-            books_dir, extensions=[".epub", ".mobi"]
-        )
-        new_files = changes["new"] + changes["modified"]
-        print(f"    需要索引: {len(new_files)} 个文件")
-
-        print("  步骤4: 建立向量索引")
-        all_docs = []
-        for file_path in new_files[:2]:
-            from src.ebook_loader import load_ebook
-
-            docs = load_ebook(file_path)
-            all_docs.extend(docs)
-            manager.mark_file_indexed(file_path, chunk_count=len(docs))
-
-        if all_docs:
-            splitter = MarkdownHeaderSplitter(chunk_size=400, chunk_overlap=50)
-            split_docs = splitter.split_documents(all_docs)
-
-            engine = RAGEngine(persist_directory=tmpdir)
-            engine.create_vectorstore(split_docs)
-
-            stats = engine.get_collection_stats()
-            print(f"    索引建立完成: {stats['count']} 个向量")
-
-        print("  步骤5: 验证索引状态")
-        idx_stats = manager.get_stats()
-        print(f"    已索引文件: {idx_stats['total_files']}")
-
-        return True
-
-
-if __name__ == "__main__":
-    os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-    tests = [
-        ("书籍目录扫描", test_books_directory_scan),
-        ("书籍增量索引", test_books_incremental_index),
-        ("书籍加载索引", test_books_load_and_index),
-        ("书籍内容搜索", test_books_search),
-        ("完整集成流程", test_full_books_integration),
-    ]
-
-    passed = 0
-    for name, test_fn in tests:
-        try:
-            if test_fn():
-                print(f"✅ {name} 测试通过")
-                passed += 1
-            else:
-                print(f"❌ {name} 测试失败")
-        except Exception as e:
-            print(f"❌ {name} 测试出错: {e}")
-
-    print(f"\n{'=' * 50}")
-    print(f"测试完成: {passed}/{len(tests)} 通过")
+    assert idx_stats["total_files"] == 2
+    assert idx_stats["total_chunks"] >= 2
+    assert collection_stats["count"] == len(split_docs)

@@ -1,94 +1,89 @@
-import sys
-import os
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from src.obsidian_loader import load_obsidian_notes, split_documents, get_note_list
+from src.obsidian_loader import get_note_list, load_obsidian_notes, split_documents
 from src.rag_engine import RAGEngine
 
 
-def test_loader():
-    print("测试笔记加载...")
-    docs = load_obsidian_notes()
-    print(f"加载了 {len(docs)} 个文档")
+class FakeEmbeddings:
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [self._embed(text) for text in texts]
 
-    for doc in docs[:3]:
-        print(f"  - {doc.metadata.get('filename', 'unknown')}")
+    def embed_query(self, text: str) -> list[float]:
+        return self._embed(text)
 
-    return len(docs) > 0
-
-
-def test_splitter():
-    print("\n测试文档分块...")
-    docs = load_obsidian_notes()
-    split_docs = split_documents(docs)
-    print(f"分块后得到 {len(split_docs)} 个 chunks")
-    return len(split_docs) > 0
+    def _embed(self, text: str) -> list[float]:
+        length = float(len(text))
+        checksum = float(sum(ord(char) for char in text) % 1000)
+        return [length, checksum, 1.0]
 
 
-def test_vectorstore():
-    print("\n测试向量数据库...")
-    docs = load_obsidian_notes()
-    if not docs:
-        print("  没有文档可测试")
-        return False
-
-    split_docs = split_documents(docs)
-    engine = RAGEngine(persist_directory="./test_chroma_db")
-
-    import shutil
-
-    if os.path.exists("./test_chroma_db"):
-        shutil.rmtree("./test_chroma_db")
-
-    engine.create_vectorstore(split_docs)
-    print(f"  向量数据库创建成功，包含 {engine.get_collection_stats()['count']} 个向量")
-
-    results = engine.search("测试查询")
-    print(f"  检索测试成功，返回 {len(results)} 个结果")
-
-    return True
+def _write_note(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
 
 
-def test_retriever():
-    print("\n测试检索器...")
-    docs = load_obsidian_notes()
-    if not docs:
-        print("  没有文档可测试")
-        return False
+def test_loader_reads_documents_from_explicit_vault(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _write_note(vault / "daily" / "note.md", "# Note\nProject knowledge lives here.")
 
-    split_docs = split_documents(docs)
-    engine = RAGEngine(persist_directory="./test_chroma_db")
+    docs = load_obsidian_notes(str(vault))
 
-    engine.create_vectorstore(split_docs)
-    retriever = engine.get_retriever(top_k=3)
-
-    docs = retriever.invoke("RAG 系统")
-    print(f"  检索器返回 {len(docs)} 个文档")
-
-    return len(docs) > 0
+    assert len(docs) == 1
+    assert docs[0].metadata["source"] == "daily/note.md"
+    assert docs[0].metadata["filename"] == "note.md"
 
 
-if __name__ == "__main__":
-    os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+def test_get_note_list_returns_relative_paths(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _write_note(vault / "z-last.md", "Later")
+    first_note = vault / "a-first.md"
+    _write_note(first_note, "First")
 
-    tests = [
-        ("笔记加载", test_loader),
-        ("文档分块", test_splitter),
-        ("向量数据库", test_vectorstore),
-        ("检索器", test_retriever),
-    ]
+    notes = get_note_list(str(vault))
 
-    passed = 0
-    for name, test_fn in tests:
-        try:
-            if test_fn():
-                print(f"✅ {name} 测试通过")
-                passed += 1
-            else:
-                print(f"❌ {name} 测试失败")
-        except Exception as e:
-            print(f"❌ {name} 测试出错: {e}")
+    assert {note["path"] for note in notes} == {"a-first.md", "z-last.md"}
+    assert all(note["filename"].endswith(".md") for note in notes)
 
-    print(f"\n{'=' * 50}")
-    print(f"测试完成: {passed}/{len(tests)} 通过")
+
+def test_splitter_splits_loaded_documents(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _write_note(vault / "note.md", " ".join(["chunk"] * 300))
+    docs = load_obsidian_notes(str(vault))
+
+    split_docs = split_documents(docs, chunk_size=80, chunk_overlap=10)
+
+    assert len(split_docs) > 1
+    assert all(doc.metadata["source"] == "note.md" for doc in split_docs)
+
+
+def test_vectorstore_can_index_documents_from_temp_vault(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _write_note(vault / "note.md", "# Topic\nRAG systems retrieve relevant chunks for a query.")
+    docs = split_documents(load_obsidian_notes(str(vault)))
+    engine = RAGEngine(
+        persist_directory=str(tmp_path / "chroma"),
+        embedding_factory=FakeEmbeddings,
+    )
+
+    engine.create_vectorstore(docs)
+    stats = engine.get_collection_stats()
+
+    assert stats["status"] == "ok"
+    assert stats["count"] == len(docs)
+
+
+def test_retriever_returns_documents_from_indexed_temp_vault(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    _write_note(vault / "rag.md", "# RAG\nRAG 系统通过检索把上下文提供给模型。")
+    docs = split_documents(load_obsidian_notes(str(vault)))
+    engine = RAGEngine(
+        persist_directory=str(tmp_path / "chroma"),
+        embedding_factory=FakeEmbeddings,
+    )
+    engine.create_vectorstore(docs)
+
+    retriever = engine.get_retriever(top_k=3, use_hybrid=False)
+    results = retriever.invoke("RAG 系统")
+
+    assert len(results) > 0
+    assert all(doc.metadata["source"] == "rag.md" for doc in results)
