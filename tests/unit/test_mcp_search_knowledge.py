@@ -28,10 +28,20 @@ class FakeRetrievalService:
         return FakeResponse()
 
 
+class FakeApp:
+    def __init__(self, retrieval_service) -> None:
+        self.retrieval_service = retrieval_service
+
+    def get_server_tools(self):
+        from src.server.tools import ServerTools
+
+        return ServerTools(indexing_service=object(), retrieval_service=self.retrieval_service)
+
+
 def test_search_knowledge_delegates_to_retrieval_service(monkeypatch) -> None:
     service = FakeRetrievalService()
 
-    monkeypatch.setattr(mcp_server, "get_retrieval_service", lambda: service)
+    monkeypatch.setattr(mcp_server, "get_app", lambda: FakeApp(service))
 
     result = mcp_server.search_knowledge(
         query="query",

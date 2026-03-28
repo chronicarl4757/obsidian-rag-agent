@@ -14,9 +14,17 @@ class FakeServerTools:
         }
 
 
+class FakeApp:
+    def __init__(self, tools) -> None:
+        self.tools = tools
+
+    def get_server_tools(self):
+        return self.tools
+
+
 def test_incremental_index_delegates_to_server_tools(monkeypatch) -> None:
     tools = FakeServerTools()
-    monkeypatch.setattr(mcp_server, "get_server_tools", lambda: tools)
+    monkeypatch.setattr(mcp_server, "get_app", lambda: FakeApp(tools))
 
     result = mcp_server.incremental_index(directory="/vault", extensions=[".md"])
 

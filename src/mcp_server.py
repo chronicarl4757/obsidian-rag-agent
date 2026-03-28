@@ -16,17 +16,14 @@ from src.ebook_loader import (
 )
 from src.incremental import IncrementalIndexManager, incremental_update_documents
 from src.config import KIMI_API_KEY, OBSIDIAN_VAULT_PATH, CHROMA_PERSIST_DIRECTORY
-from src.indexing import IndexingService
-from src.retrieval import RetrievalService, SearchRequest
+from src.retrieval import SearchRequest
 from src.services import build_query_enhancement_service
-from src.server import ServerTools
+from src.server import ApplicationContainer
 
 mcp = FastMCP("Obsidian-RAG-Agent")
 
 rag_engine = RAGEngine()
-retrieval_service = None
-indexing_service = None
-server_tools = None
+app_container = None
 
 
 def initialize_rag():
@@ -42,44 +39,22 @@ def initialize_rag():
     return rag_engine.get_collection_stats().get("count", 0)
 
 
-def get_retrieval_service():
-    global retrieval_service
-    if retrieval_service is None or retrieval_service.rag_engine is not rag_engine:
+def get_app():
+    global app_container
+    if app_container is None or app_container.rag_engine is not rag_engine:
         from src.config import KIMI_BASE_URL
 
-        retrieval_service = RetrievalService(
-            rag_engine=rag_engine,
-            enhancer_factory=lambda: build_query_enhancement_service(
-                api_key=KIMI_API_KEY,
-                base_url=KIMI_BASE_URL,
-            ),
-        )
-    return retrieval_service
-
-
-def get_indexing_service():
-    global indexing_service
-    if indexing_service is None or indexing_service.rag_engine is not rag_engine:
-        indexing_service = IndexingService(
+        app_container = ApplicationContainer(
             rag_engine=rag_engine,
             index_manager=get_index_manager(),
             note_loader=load_obsidian_notes,
             ebook_loader=load_ebook,
+            query_enhancement_factory=lambda: build_query_enhancement_service(
+                api_key=KIMI_API_KEY,
+                base_url=KIMI_BASE_URL,
+            ),
         )
-    return indexing_service
-
-
-def get_server_tools():
-    global server_tools
-    if server_tools is None:
-        server_tools = ServerTools(
-            indexing_service=get_indexing_service(),
-            retrieval_service=get_retrieval_service(),
-        )
-    else:
-        server_tools.indexing_service = get_indexing_service()
-        server_tools.retrieval_service = get_retrieval_service()
-    return server_tools
+    return app_container
 
 
 @mcp.tool()
@@ -154,7 +129,7 @@ def search_knowledge(
         if stats.get("count", 0) == 0:
             initialize_rag()
 
-        return get_server_tools().search_knowledge(
+        return get_app().get_server_tools().search_knowledge(
             query=query,
             top_k=top_k,
             use_hybrid=use_hybrid,
@@ -174,7 +149,7 @@ def build_index(use_markdown_headers: bool = True) -> dict:
     - use_markdown_headers: 是否使用Markdown标题分块
     """
     try:
-        return get_server_tools().build_index(
+        return get_app().get_server_tools().build_index(
             use_markdown_headers=use_markdown_headers,
         )
     except Exception as e:
@@ -185,7 +160,7 @@ def build_index(use_markdown_headers: bool = True) -> dict:
 def get_stats() -> dict:
     """获取知识库统计信息"""
     try:
-        return get_server_tools().get_stats()
+        return get_app().get_server_tools().get_stats()
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -291,7 +266,7 @@ def incremental_index(
     - directory: 要索引的目录路径，默认为OBSIDIAN_VAULT_PATH
     - extensions: 文件扩展名列表，默认为 [".md", ".epub", ".mobi"]"""
     try:
-        return get_server_tools().incremental_index(
+        return get_app().get_server_tools().incremental_index(
             directory=directory or OBSIDIAN_VAULT_PATH,
             extensions=extensions,
         )
@@ -327,7 +302,7 @@ def cleanup_index() -> dict:
 def index_status() -> dict:
     """获取索引状态和统计信息"""
     try:
-        return get_server_tools().index_status()
+        return get_app().get_server_tools().index_status()
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
