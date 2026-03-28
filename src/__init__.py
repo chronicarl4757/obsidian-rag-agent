@@ -1,8 +1,6 @@
-from src.config import *
-from src.embeddings import get_embedding_function
-from src.obsidian_loader import load_obsidian_notes, split_documents, get_note_list
-from src.rag_engine import RAGEngine
-from src.evaluator import RAGEvaluator
+from importlib import import_module
+from typing import Any
+
 
 __all__ = [
     "get_embedding_function",
@@ -12,3 +10,16 @@ __all__ = [
     "RAGEngine",
     "RAGEvaluator",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "get_embedding_function":
+        return import_module("src.embeddings").get_embedding_function
+    if name in {"load_obsidian_notes", "split_documents", "get_note_list"}:
+        module = import_module("src.obsidian_loader")
+        return getattr(module, name)
+    if name == "RAGEngine":
+        return import_module("src.rag_engine").RAGEngine
+    if name == "RAGEvaluator":
+        return import_module("src.evaluator").RAGEvaluator
+    raise AttributeError(f"module 'src' has no attribute {name!r}")
