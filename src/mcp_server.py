@@ -16,13 +16,17 @@ from src.ebook_loader import (
 )
 from src.incremental import IncrementalIndexManager, incremental_update_documents
 from src.config import KIMI_API_KEY, OBSIDIAN_VAULT_PATH, CHROMA_PERSIST_DIRECTORY
+from src.indexing import IndexingService
 from src.retrieval import RetrievalService, SearchRequest
 from src.services import build_query_enhancement_service
+from src.server import ServerTools
 
 mcp = FastMCP("Obsidian-RAG-Agent")
 
 rag_engine = RAGEngine()
 retrieval_service = None
+indexing_service = None
+server_tools = None
 
 
 def initialize_rag():
@@ -51,6 +55,31 @@ def get_retrieval_service():
             ),
         )
     return retrieval_service
+
+
+def get_indexing_service():
+    global indexing_service
+    if indexing_service is None or indexing_service.rag_engine is not rag_engine:
+        indexing_service = IndexingService(
+            rag_engine=rag_engine,
+            index_manager=get_index_manager(),
+            note_loader=load_obsidian_notes,
+            ebook_loader=load_ebook,
+        )
+    return indexing_service
+
+
+def get_server_tools():
+    global server_tools
+    if server_tools is None:
+        server_tools = ServerTools(
+            indexing_service=get_indexing_service(),
+            retrieval_service=get_retrieval_service(),
+        )
+    else:
+        server_tools.indexing_service = get_indexing_service()
+        server_tools.retrieval_service = get_retrieval_service()
+    return server_tools
 
 
 @mcp.tool()
@@ -125,26 +154,14 @@ def search_knowledge(
         if stats.get("count", 0) == 0:
             initialize_rag()
 
-        response = get_retrieval_service().search(
-            SearchRequest(
-                query=query,
-                top_k=top_k,
-                use_hybrid=use_hybrid,
-                use_reranker=use_reranker,
-                use_multi_query=use_multi_query,
-                use_hyde=use_hyde,
-            )
+        return get_server_tools().search_knowledge(
+            query=query,
+            top_k=top_k,
+            use_hybrid=use_hybrid,
+            use_reranker=use_reranker,
+            use_multi_query=use_multi_query,
+            use_hyde=use_hyde,
         )
-
-        return {
-            "status": "success",
-            "query": response.query,
-            "total_docs": response.total_docs,
-            "results": response.results,
-            "retrieval_mode": response.retrieval_mode,
-            "rewrite_mode": response.rewrite_mode,
-            "reranked": response.reranked,
-        }
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -157,22 +174,9 @@ def build_index(use_markdown_headers: bool = True) -> dict:
     - use_markdown_headers: 是否使用Markdown标题分块
     """
     try:
-        docs = load_obsidian_notes()
-        if not docs:
-            return {"status": "error", "message": "未找到任何笔记文件"}
-
-        split_docs = rag_engine.create_vectorstore(
-            docs,
+        return get_server_tools().build_index(
             use_markdown_headers=use_markdown_headers,
         )
-
-        return {
-            "status": "success",
-            "message": f"索引构建完成",
-            "total_documents": len(docs),
-            "total_chunks": len(split_docs),
-            "markdown_headers_enabled": use_markdown_headers,
-        }
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -181,11 +185,7 @@ def build_index(use_markdown_headers: bool = True) -> dict:
 def get_stats() -> dict:
     """获取知识库统计信息"""
     try:
-        stats = rag_engine.get_collection_stats()
-        return {
-            "status": "success",
-            "stats": stats,
-        }
+        return get_server_tools().get_stats()
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -291,67 +291,10 @@ def incremental_index(
     - directory: 要索引的目录路径，默认为OBSIDIAN_VAULT_PATH
     - extensions: 文件扩展名列表，默认为 [".md", ".epub", ".mobi"]"""
     try:
-        target_dir = directory or OBSIDIAN_VAULT_PATH
-        exts = extensions or [".md", ".epub", ".mobi"]
-
-        manager = get_index_manager()
-        changes = manager.scan_directory_for_changes(target_dir, exts)
-
-        files_to_index = changes["new"] + changes["modified"]
-        if not files_to_index:
-            return {
-                "status": "success",
-                "message": "没有需要索引的文件",
-                "changes": changes,
-            }
-
-        total_chunks = 0
-        indexed_files = []
-
-        for file_path in files_to_index:
-            ext = Path(file_path).suffix.lower()
-
-            if ext == ".md":
-                from src.obsidian_loader import load_obsidian_notes
-
-                vault_root = Path(target_dir)
-                relative_source = str(Path(file_path).resolve().relative_to(vault_root.resolve()))
-                deleted_count = rag_engine.delete_by_source(relative_source)
-                docs = [
-                    d
-                    for d in load_obsidian_notes(str(vault_root))
-                    if d.metadata.get("source") == relative_source
-                ]
-            elif ext in [".epub", ".mobi"]:
-                deleted_count = rag_engine.delete_by_source(file_path)
-                docs = load_ebook(file_path)
-            else:
-                continue
-
-            if docs:
-                from src.splitters import MarkdownHeaderSplitter
-
-                splitter = MarkdownHeaderSplitter(chunk_size=400, chunk_overlap=50)
-                split_docs = splitter.split_documents(docs) if splitter else docs
-
-                if rag_engine.vectorstore is None:
-                    rag_engine.load_vectorstore()
-
-                rag_engine.vectorstore.add_documents(split_docs)
-                rag_engine.add_to_documents_cache(split_docs)
-                manager.mark_file_indexed(file_path, chunk_count=len(split_docs))
-                total_chunks += len(split_docs)
-                indexed_files.append(file_path)
-
-        return {
-            "status": "success",
-            "message": f"成功索引 {len(indexed_files)} 个文件，共 {total_chunks} 个chunks",
-            "indexed_files": indexed_files,
-            "chunks_added": total_chunks,
-            "new_files": len(changes["new"]),
-            "modified_files": len(changes["modified"]),
-            "deleted_files": len(changes["deleted"]),
-        }
+        return get_server_tools().incremental_index(
+            directory=directory or OBSIDIAN_VAULT_PATH,
+            extensions=extensions,
+        )
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -384,15 +327,7 @@ def cleanup_index() -> dict:
 def index_status() -> dict:
     """获取索引状态和统计信息"""
     try:
-        manager = get_index_manager()
-        stats = manager.get_stats()
-        rag_stats = rag_engine.get_collection_stats()
-
-        return {
-            "status": "success",
-            "index_state": stats,
-            "vectorstore_stats": rag_stats,
-        }
+        return get_server_tools().index_status()
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
