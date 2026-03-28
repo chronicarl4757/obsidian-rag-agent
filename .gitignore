@@ -28,3 +28,6 @@ test_chroma_db/
 
 # Node (for MCP)
 node_modules/
+
+# Local git worktrees
+.worktrees/
