@@ -8,7 +8,7 @@
 
 **核心流程：**
 ```
-Obsidian Vault (.md文件) 
+Obsidian Vault (.md文件) / Books (.epub/.mobi)
     → MarkdownHeaderSplitter (语义分块)
     → ChromaDB (向量存储)
     → HybridRetriever (BM25+Vector检索)
@@ -23,6 +23,8 @@ src/
 ├── config.py           # RETRIEVER_CONFIG 配置字典
 ├── embeddings.py       # BAAI/bge-large-zh-v1.5 嵌入模型
 ├── obsidian_loader.py  # 笔记加载 + 分块
+├── ebook_loader.py     # 电子书加载 (EPUB/MOBI)
+├── incremental.py       # 增量索引管理
 ├── rag_engine.py       # RAGEngine 核心类
 ├── mcp_server.py       # MCP工具入口
 ├── evaluator.py        # RAG评估指标
@@ -109,6 +111,44 @@ docs = multi_query_retrieve(engine, query, enhancer, top_k=4)
 docs = hyde_retrieve(engine, query, enhancer, top_k=4)
 ```
 
+### EbookLoader (`src/ebook_loader.py`)
+
+```python
+from src.ebook_loader import load_ebook, load_ebooks_from_directory, get_ebook_list
+
+# 加载单本电子书
+docs = load_ebook("/path/to/book.epub")
+
+# 从目录加载所有电子书
+docs = load_ebooks_from_directory("~/notes/books")
+
+# 列出书籍目录中的电子书
+ebooks = get_ebook_list("~/notes/books")
+for book in ebooks:
+    print(f"{book['filename']}: {book['size']} bytes")
+```
+
+### IncrementalIndexManager (`src/incremental.py`)
+
+```python
+from src.incremental import IncrementalIndexManager
+
+manager = IncrementalIndexManager("./chroma_db")
+
+# 扫描变更
+changes = manager.scan_directory_for_changes(
+    directory="~/notes",
+    extensions=[".md", ".epub", ".mobi"]
+)
+# 返回: {"new": [...], "modified": [...], "unchanged": [...], "deleted": [...]}
+
+# 标记文件已索引
+manager.mark_file_indexed("/path/to/file.md", chunk_count=10)
+
+# 获取统计
+stats = manager.get_stats()
+```
+
 ## MCP 工具
 
 ### search_knowledge
@@ -128,6 +168,25 @@ search_knowledge(
 
 ```python
 build_index(use_markdown_headers: bool = True)
+```
+
+### 增量索引工具
+
+```python
+# 扫描书籍目录
+scan_books_directory(directory="~/notes/books")
+
+# 增量索引新增/修改文件
+incremental_index(directory="~/notes")
+
+# 将指定电子书加载到索引
+load_ebook_to_index(file_path="/path/to/book.epub")
+
+# 查看索引状态
+index_status()
+
+# 清理已删除文件的记录
+cleanup_index()
 ```
 
 ### get_config / update_config
